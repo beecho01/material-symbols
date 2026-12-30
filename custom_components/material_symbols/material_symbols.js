@@ -10,12 +10,21 @@
     // Cache for storing individual icons
     const iconCache = {};
 
+    // Icon requests in progress, so cards showing the same icon share one
+    const pendingIcons = {};
+
+    // About five minutes of retries once the integration reports ready
+    const iconMaxAttempts = 39;
+
     // Integration ready check
     let integrationReady = false;
     let readyCheckPromise = null;
 
-    // Function to check if the integration is ready
-    async function checkIntegrationReady(retries = 5, delay = 1000) {
+    // Wait until the integration's icon endpoints respond. HA serves the frontend
+    // before every integration is set up, so this keeps retrying (backoff capped at
+    // maxDelay) rather than giving up; a page loaded during startup recovers on its
+    // own. All callers share one in-flight check.
+    async function checkIntegrationReady(delay = 1000, maxDelay = 10000) {
         if (integrationReady) {
             return true;
         }
@@ -25,31 +34,40 @@
         }
 
         readyCheckPromise = (async () => {
-            for (let i = 0; i < retries; i++) {
+            for (let attempt = 1; ; attempt++) {
                 try {
                     const testUrl = `/${iconSet}/m3o/icons.json`;
-                    const response = await fetch(testUrl, { 
+                    const response = await fetch(testUrl, {
                         cache: 'no-cache',
                         headers: { 'Cache-Control': 'no-cache' }
                     });
                     if (response.ok) {
                         integrationReady = true;
-                        console.debug(`Material Symbols integration ready after ${i + 1} attempt(s)`);
+                        console.debug(`Material Symbols integration ready after ${attempt} attempt(s)`);
                         return true;
                     }
                 } catch (error) {
-                    console.debug(`Integration ready check attempt ${i + 1} failed:`, error.message);
+                    console.debug(`Integration ready check attempt ${attempt} failed:`, error.message);
                 }
-                
-                if (i < retries - 1) {
-                    await new Promise(resolve => setTimeout(resolve, delay * Math.pow(1.5, i)));
+
+                if (attempt === 5) {
+                    console.warn("Material Symbols integration not ready after 5 attempts, still retrying");
                 }
+                await new Promise(resolve => setTimeout(resolve, Math.min(delay * Math.pow(1.5, attempt - 1), maxDelay)));
             }
-            console.warn(`Material Symbols integration not ready after ${retries} attempts`);
-            return false;
         })();
 
         return readyCheckPromise;
+    }
+
+    // Drop an earlier "ready" result and ask the server again. HA may have restarted
+    // since. If a check is already running, wait for that one.
+    function recheckIntegrationReady() {
+        if (integrationReady) {
+            integrationReady = false;
+            readyCheckPromise = null;
+        }
+        return checkIntegrationReady();
     }
 
     // Function to fetch the list of icons for a given set with retry logic
@@ -63,11 +81,7 @@
         }
 
         // Wait for integration to be ready
-        const ready = await checkIntegrationReady();
-        if (!ready) {
-            console.error(`Integration not ready, cannot fetch icon list for ${set}`);
-            return [];
-        }
+        await checkIntegrationReady();
 
         const url = `/${iconSet}/${set}/icons.json`;
         let lastError = null;
@@ -112,6 +126,74 @@
         return [];
     }
 
+    // Fetch one SVG and return its icon data, or throw
+    async function fetchIcon(set, iconName) {
+        const response = await fetch(`/${iconSet}/${set}/${iconName}.svg`);
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        }
+
+        const svgText = await response.text();
+        if (!svgText || !svgText.trim()) {
+            throw new Error(`Empty SVG response for ${iconName} in ${set}`);
+        }
+
+        const parser = new DOMParser();
+        const svgDoc = parser.parseFromString(svgText, "image/svg+xml");
+
+        // Check for parsing errors
+        const parseError = svgDoc.querySelector("parsererror");
+        if (parseError) {
+            throw new Error(`SVG parsing error for ${iconName} in ${set}`);
+        }
+
+        const svgElement = svgDoc.querySelector("svg");
+        if (!svgElement) {
+            throw new Error(`No SVG element found for ${iconName} in ${set}`);
+        }
+
+        const paths = Array.from(svgElement.querySelectorAll("path"))
+            .map(path => path.getAttribute("d"))
+            .filter(Boolean);
+
+        if (paths.length === 0) {
+            throw new Error(`No valid paths found in SVG for ${iconName} in ${set}`);
+        }
+
+        return {
+            viewBox: svgElement.getAttribute("viewBox") || "0 0 24 24",
+            path: paths.join(" ")
+        };
+    }
+
+    // Load an icon, retrying until it arrives. ha-icon asks once and never again, so
+    // returning null leaves the icon blank until its card is re-created. The readiness
+    // check alone isn't enough: HA can restart after it has passed, it only covers m3o,
+    // and HA's service worker can answer it from cache while the integration is down.
+    async function loadIcon(set, iconName) {
+        for (let attempt = 1; ; attempt++) {
+            try {
+                const iconData = await fetchIcon(set, iconName);
+                console.debug(`Fetched icon ${iconName} from set ${set} after ${attempt} attempt(s)`);
+                return iconData;
+            } catch (error) {
+                console.debug(`Error fetching icon ${iconName} from ${set} (attempt ${attempt}):`, error.message);
+
+                // Stop early if the icon list shows there is no such icon
+                const iconNames = iconListCache[set];
+                const unknownIcon = attempt > 1 && iconNames && !iconNames.includes(iconName);
+                if (unknownIcon || attempt >= iconMaxAttempts) {
+                    console.error(`Failed to fetch icon ${iconName} from ${set}:`, error);
+                    return null;
+                }
+            }
+
+            // Wait out a restart on the shared check, then back off (capped at 10s)
+            await recheckIntegrationReady();
+            await new Promise(resolve => setTimeout(resolve, Math.min(200 * Math.pow(1.5, attempt - 1), 10000)));
+        }
+    }
+
     // List of icon sets to load
     const iconSets = ["m3o", "m3of", "m3s", "m3sf", "m3r", "m3rf"];
 
@@ -119,112 +201,33 @@
     (async () => {
         try {
             console.debug("Material Symbols: Starting initialisation");
-            
-            // Wait for integration to be ready
-            const ready = await checkIntegrationReady();
-            if (!ready) {
-                console.error("Material Symbols: Integration not ready, initialisation failed");
-                return;
-            }
 
-            // Fetch all icon lists concurrently with proper error handling
-            const fetchPromises = iconSets.map(async (set) => {
-                try {
-                    await fetchIconList(set);
-                    return { set, success: true };
-                } catch (error) {
-                    console.error(`Error fetching icon list for ${set}:`, error);
-                    return { set, success: false, error };
-                }
-            });
-            
-            const results = await Promise.allSettled(fetchPromises);
-            const successful = results.filter(result => 
-                result.status === 'fulfilled' && result.value.success
-            ).length;
-            
-            console.debug(`Material Symbols: Fetched ${successful}/${iconSets.length} icon lists successfully`);
-
-            // Define the custom icons for each set
+            // Define the custom icons for each set straight away, before any await.
+            // HA's ha-icon only calls getIcon for a prefix that is already registered;
+            // an icon rendered before registration stays blank until it is re-created.
+            // getIcon retries, and getIconList waits for the integration, by themselves.
             iconSets.forEach(set => {
                 window.customIcons = window.customIcons || {};
                 window.customIcons[set] = {
-                    getIcon: async (iconName) => {
+                    getIcon: (iconName) => {
                         const key = `${set}:${iconName}`;
-                        
+
                         // Check cache first
                         if (iconCache[key]) {
                             console.debug(`Icon ${iconName} from set ${set} found in cache`);
-                            return iconCache[key];
+                            return Promise.resolve(iconCache[key]);
                         }
 
-                        // Ensure integration is ready
-                        const ready = await checkIntegrationReady();
-                        if (!ready) {
-                            console.error(`Integration not ready, cannot fetch icon ${iconName} from ${set}`);
-                            return null;
-                        }
-
-                        const iconUrl = `/${iconSet}/${set}/${iconName}.svg`;
-                        let lastError = null;
-
-                        // Retry logic for individual icons
-                        for (let attempt = 1; attempt <= 2; attempt++) {
-                            try {
-                                console.debug(`Fetching icon ${iconName} from ${set}, attempt ${attempt}`);
-                                const response = await fetch(iconUrl);
-                                
-                                if (!response.ok) {
-                                    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+                        if (!pendingIcons[key]) {
+                            pendingIcons[key] = loadIcon(set, iconName).then(iconData => {
+                                delete pendingIcons[key];
+                                if (iconData) {
+                                    iconCache[key] = iconData;
                                 }
-                                
-                                const svgText = await response.text();
-                                if (!svgText || !svgText.trim()) {
-                                    throw new Error(`Empty SVG response for ${iconName} in ${set}`);
-                                }
-                                
-                                const parser = new DOMParser();
-                                const svgDoc = parser.parseFromString(svgText, "image/svg+xml");
-                                
-                                // Check for parsing errors
-                                const parseError = svgDoc.querySelector("parsererror");
-                                if (parseError) {
-                                    throw new Error(`SVG parsing error for ${iconName} in ${set}`);
-                                }
-                                
-                                const svgElement = svgDoc.querySelector("svg");
-                                if (!svgElement) {
-                                    throw new Error(`No SVG element found for ${iconName} in ${set}`);
-                                }
-
-                                const paths = Array.from(svgElement.querySelectorAll("path"))
-                                    .map(path => path.getAttribute("d"))
-                                    .filter(Boolean);
-                                    
-                                if (paths.length === 0) {
-                                    throw new Error(`No valid paths found in SVG for ${iconName} in ${set}`);
-                                }
-
-                                const iconData = {
-                                    viewBox: svgElement.getAttribute("viewBox") || "0 0 24 24",
-                                    path: paths.join(" ")
-                                };
-                                
-                                iconCache[key] = iconData;
-                                console.debug(`Fetched and cached icon ${iconName} from set ${set}`);
                                 return iconData;
-                            } catch (error) {
-                                lastError = error;
-                                console.warn(`Error fetching icon ${iconName} from ${set} (attempt ${attempt}):`, error.message);
-                                
-                                if (attempt < 2) {
-                                    await new Promise(resolve => setTimeout(resolve, 200));
-                                }
-                            }
+                            });
                         }
-                        
-                        console.error(`Failed to fetch icon ${iconName} from ${set}:`, lastError);
-                        return null;
+                        return pendingIcons[key];
                     },
                     getIconList: async () => {
                         try {
@@ -239,6 +242,24 @@
             });
             
             console.debug(`Material Symbols: Custom icons defined for all sets`);
+
+            // Pre-load all icon lists in the background once the integration is ready
+            const fetchPromises = iconSets.map(async (set) => {
+                try {
+                    await fetchIconList(set);
+                    return { set, success: true };
+                } catch (error) {
+                    console.error(`Error fetching icon list for ${set}:`, error);
+                    return { set, success: false, error };
+                }
+            });
+
+            // Promise.all, not allSettled: each fetch above catches its own errors, and
+            // allSettled needs Chrome 76. HA supports Chrome 67 and loads this file as-is.
+            const results = await Promise.all(fetchPromises);
+            const successful = results.filter(result => result.success).length;
+
+            console.debug(`Material Symbols: Fetched ${successful}/${iconSets.length} icon lists successfully`);
         } catch (error) {
             console.error("Material Symbols: Initialisation failed:", error);
         }
@@ -246,7 +267,7 @@
 
     // Log a styled message to the console
     console.info(
-        "%c MATERIAL SYMBOLS                    %c %c 2026.12.13  ",
+        "%c MATERIAL SYMBOLS                    %c %c 2026.12.30  ",
         '@import url("https://fonts.googleapis.com/css2?family=Roboto");background-color:#1FBEF2;color:#FFFFFF;padding:3px 43px 2px 8px;border-radius:999vh;border:5px solid #1FBEF2;font-family:"Roboto", sans-serif;margin-top:18px',
         '@import url("https://fonts.googleapis.com/css2?family=Roboto");background-color:#FFFFFF;color:#1FBEF2;padding:3px 8px 2px 0;border-radius:999vh 0 0 999vh;border:0;font-family:"Roboto", sans-serif;margin-left:-94px',
         '@import url("https://fonts.googleapis.com/css2?family=Roboto");background-color:#FFFFFF;color:#1FBEF2;padding:3px 9px 2px 0;border-radius:0 999vh 999vh 0;border:0;font-family:"Roboto", sans-serif;margin-left:-1px;margin-bottom:18px'
